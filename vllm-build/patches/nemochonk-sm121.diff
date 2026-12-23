@@ -1,0 +1,650 @@
+diff --git a/vllm/model_executor/layers/fused_moe/activation.py b/vllm/model_executor/layers/fused_moe/activation.py
+index 9a9a68e..5deafa5 100644
+--- a/vllm/model_executor/layers/fused_moe/activation.py
++++ b/vllm/model_executor/layers/fused_moe/activation.py
+@@ -135,6 +135,7 @@ _APPLY_MOE_ACTIVATIONS = frozenset(
+         MoEActivation.GELU_NO_MUL,
+         MoEActivation.GELU_TANH_NO_MUL,
+         MoEActivation.RELU2_NO_MUL,
++        MoEActivation.CLAMPED_RELU2_NO_MUL,
+     }
+ )
+ 
+@@ -411,6 +412,11 @@ def apply_moe_activation(
+         else:
+             F.relu(input, inplace=True)
+             torch.square(input, out=output)
++    elif activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
++        limit = config.activation_clamped_relu2_limit
++        assert limit is not None
++        clamped = (limit * torch.tanh(input.float() / limit)).to(input.dtype)
++        output.copy_(torch.relu(clamped).square())
+     else:
+         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
+ 
+diff --git a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
+index accfe54..9529acf 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
+@@ -208,6 +208,14 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
+             )
+ 
+         self.gemm1_clamp_limit = _per_expert(quant_config.gemm1_clamp_limit)
++        self.clamped_relu2_limit = None
++        if moe_config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
++            limit = moe_config.activation_clamped_relu2_limit
++            if limit is None or limit <= 0:
++                raise ValueError("Clamped ReLU² requires a positive limit")
++            self.clamped_relu2_limit = torch.full(
++                (1,), limit, dtype=torch.float32, device=self.device
++            )
+         self.gemm1_alpha = _per_expert(quant_config.gemm1_alpha)
+         self.gemm1_beta = _per_expert(quant_config.gemm1_beta)
+ 
+@@ -240,6 +248,11 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
+         # Only the MXFP4 path passes the expert biases to the kernel.
+         if moe_config.has_bias and weight_key != kMxfp4Static:
+             return False, "kernel supports expert bias only with mxfp4 weights"
++        if moe_config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL and not (
++            current_platform.is_device_capability_family(120)
++            and (weight_key, activation_key) == (kNvfp4Static, kNvfp4Dynamic)
++        ):
++            return False, "the unfused clamped ReLU² path requires SM12x NVFP4"
+         return mk.FusedMoEExperts.is_supported_config(
+             cls, moe_config, weight_key, activation_key, activation_format
+         )
+@@ -306,6 +319,7 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
+             MoEActivation.SILU,
+             MoEActivation.GELU_TANH,
+             MoEActivation.RELU2_NO_MUL,
++            MoEActivation.CLAMPED_RELU2_NO_MUL,
+             MoEActivation.SWIGLUOAI,
+             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+         ]
+@@ -502,6 +516,11 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
+             ep_size=self.ep_size,
+             ep_rank=self.ep_rank,
+             activation_type=activation_to_flashinfer_type(activation),
++            **(
++                {"clamped_relu2_limit": self.clamped_relu2_limit}
++                if activation == MoEActivation.CLAMPED_RELU2_NO_MUL
++                else {}
++            ),
+             # Informs FlashInfer to use the block-scale decoding path when True
+             use_deepseek_fp8_block_scale=self.use_deepseek_fp8_block_scale,
+             use_mxfp8_act_scaling=use_mxfp8_act_scaling,
+diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
+index 4be952a..e16a7f2 100644
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -149,6 +149,10 @@ class LogitsProcessor(PluggableLayer):
+                 lm_head, hidden_states, bias=embedding_bias
+             )
+ 
++        apply_with_dtype = getattr(lm_head.quant_method, "apply_with_output_dtype", None)
++        if apply_with_dtype is not None:
++            return apply_with_dtype(lm_head, hidden_states, embedding_bias, self.head_dtype)
++
+         # A quant config that excludes lm_head hands out UnquantizedLinearMethod
+         # rather than UnquantizedEmbeddingMethod, so accept both: either way the
+         # weight is plain and `lm_head.weight` can be cast directly.
+diff --git a/vllm/model_executor/layers/quantization/__init__.py b/vllm/model_executor/layers/quantization/__init__.py
+index 058e8a3..8a39d70 100644
+--- a/vllm/model_executor/layers/quantization/__init__.py
++++ b/vllm/model_executor/layers/quantization/__init__.py
+@@ -40,6 +40,7 @@ QuantizationMethods = Literal[
+     "inkling2",
+     "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts",
+     "mistral_bf16_mxfp4_mxfp8_routed_experts",
++    "mistral_nvfp4_routed_experts",
+     "online",
+     # Below are online quant shorthand names (see vllm.config.quantization).
+     # Listed here as strings to avoid a circular import; kept in sync with
+@@ -144,6 +145,9 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
+         MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
+         MistralModelOptMxfp4Mxfp8RoutedExpertsConfig,
+     )
++    from vllm.models.mistral.mistral_large5.nvidia.nvfp4_routed_experts import (
++        MistralNvfp4RoutedExpertsConfig,
++    )
+ 
+     from .auto_awq import AutoAWQConfig
+     from .auto_gptq import AutoGPTQConfig
+@@ -169,6 +173,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
+     from .w4afp8 import W4AFP8Config
+ 
+     method_to_config: dict[str, type[QuantizationConfig]] = {
++        "mistral_nvfp4_routed_experts": MistralNvfp4RoutedExpertsConfig,
+         "awq": AutoAWQConfig,
+         "awq_marlin": AutoAWQConfig,
+         "auto_awq": AutoAWQConfig,
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/model.py b/vllm/models/mistral/mistral_large5/nvidia/model.py
+index 9aec288..afc9125 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/model.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/model.py
+@@ -35,6 +35,11 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
+ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
++from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
++from vllm.model_executor.layers.quantization.online.fp8 import Fp8PtpcOnlineLinearMethod
++from vllm.models.mistral.mistral_large5.nvidia.nvfp4_routed_experts import (
++    MistralNvfp4Linear,
++)
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.mamba.mamba_utils import (
+     MambaStateCopyFunc,
+@@ -886,7 +891,10 @@ def _linear_precision_sets_for_module(
+             parent, dot, leaf = name.rpartition(".")
+             shards = packed_modules_mapping.get(leaf, [leaf])
+             expanded = [f"{parent}{dot}{shard}" for shard in shards]
+-            if isinstance(module.quant_method, UnquantizedLinearMethod):
++            if isinstance(
++                module.quant_method,
++                (UnquantizedLinearMethod, Fp8PtpcOnlineLinearMethod, MistralNvfp4Linear),
++            ):
+                 bf16_linears.update(expanded)
+             elif hasattr(module, "weight") and module.weight.dtype == MXFP8_VALUE_DTYPE:
+                 mxfp8_linears.update(expanded)
+@@ -922,6 +930,13 @@ def prepare_ml5_weights(
+     ) = _linear_precision_sets_for_module(root, packed_modules_mapping)
+     mxfp8_moe_prefix_tuple = tuple(mxfp8_moe_prefixes)
+     mxfp4_moe_prefix_tuple = tuple(mxfp4_moe_prefixes)
++    nvfp4_moe_prefixes = tuple(
++        name.removesuffix(".routed_experts") + "."
++        for name, module in root.named_modules()
++        if isinstance(module, RoutedExperts)
++        and isinstance(module.quant_method, ModelOptNvFp4FusedMoE)
++        and module.quant_method.use_a16
++    )
+ 
+     pending_bf16: dict[str, torch.Tensor] = {}
+     pending_scales: dict[str, torch.Tensor] = {}
+@@ -936,6 +951,8 @@ def prepare_ml5_weights(
+             continue
+ 
+         layer, _, leaf = mapped_name.rpartition(".")
++        if leaf == "weight_scale_2" and layer.startswith(nvfp4_moe_prefixes):
++            yield f"{layer}.input_scale", torch.ones_like(tensor)
+         is_mxfp8_target = layer in mxfp8_linears or (
+             bool(mxfp8_moe_prefix_tuple) and layer.startswith(mxfp8_moe_prefix_tuple)
+         )
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py b/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
+new file mode 100644
+index 0000000..46fc155
+--- /dev/null
++++ b/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
+@@ -0,0 +1,238 @@
++import os
++import json
++import re
++from pathlib import Path
++from typing import Any, Literal
++
++import torch
++from torch import nn
++
++from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
++    FlashInferCutlassNvFp4LinearKernel,
++    NvFp4LinearLayerConfig,
++)
++from vllm.model_executor.layers.fused_moe import RoutedExperts
++from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
++from vllm.model_executor.layers.quantization.base_config import (
++    QuantizationConfig,
++    QuantizeMethodBase,
++)
++from vllm.model_executor.layers.quantization.modelopt import (
++    ModelOptNvFp4Config,
++    ModelOptNvFp4FusedMoE,
++)
++from vllm.model_executor.layers.quantization.online.fp8 import (
++    Fp8PtpcOnlineLinearMethod,
++    OnlineLinearBase,
++)
++from vllm.model_executor.layers.quantization.online.nvfp4 import _quantize_nvfp4
++from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
++    ref_nvfp4_quant_dequant,
++)
++from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
++from vllm.model_executor.utils import replace_parameter
++
++TEXT_LAYER = re.compile(r"(?:^|\.)language_model\.model\.layers\.(\d+)\.")
++CALIBRATION = {}
++
++
++class CalibratingFp8Linear(Fp8PtpcOnlineLinearMethod):
++    def __init__(self, prefix):
++        super().__init__()
++        self.prefix = prefix
++
++    def process_weights_after_loading(self, layer):
++        if getattr(layer, "_already_called_process_weights_after_loading", False):
++            return
++        weight = self.get_weight_for_quantization(layer)
++        if weight.shape[-1] % 32 == 0 and weight.shape[0] % 32 == 0:
++            sample = weight[::max(1, weight.shape[0] // 64)][:64].float().contiguous()
++            scale = 2688.0 / weight.abs().amax().float().clamp_min(1e-12)
++            reconstructed = ref_nvfp4_quant_dequant(sample, scale, 16)
++            error = (sample - reconstructed).norm() / sample.norm().clamp_min(1e-12)
++            CALIBRATION[self.prefix] = {"weight_error": error.item()}
++        super().process_weights_after_loading(layer)
++
++    def apply(self, layer, x, bias=None):
++        if self.prefix in CALIBRATION and Path("/tuning/calibrate").exists():
++            rows = x.reshape(-1, x.shape[-1]).detach()
++            amax = rows.abs().amax().float()
++            entry = CALIBRATION[self.prefix]
++            previous = entry.get("activation_amax", amax)
++            entry["activation_amax"] = torch.maximum(previous, amax)
++        return super().apply(layer, x, bias)
++
++
++def save_calibration():
++    if CALIBRATION:
++        values = {
++            name: {key: float(value) for key, value in entry.items()}
++            for name, entry in CALIBRATION.items()
++        }
++        Path("/tuning/calibration.json").write_text(json.dumps(values, indent=2))
++
++
++class MistralNvfp4Linear(OnlineLinearBase):
++    def __init__(self, activation_amax):
++        super().__init__()
++        self.activation_amax = activation_amax
++
++    def create_weights(self, layer, *args, **kwargs):
++        super().create_weights(layer, *args, **kwargs)
++        self.kernel = FlashInferCutlassNvFp4LinearKernel(NvFp4LinearLayerConfig())
++
++    def process_weights_after_loading(self, layer):
++        if getattr(layer, "_already_called_process_weights_after_loading", False):
++            return
++        weight = self.get_weight_for_quantization(layer)
++        amax = weight.abs().amax().float()
++        packed, scales, weight_scale = _quantize_nvfp4(weight, amax)
++        input_scale = torch.tensor(
++            max(self.activation_amax, 1e-6) / 2688.0,
++            dtype=torch.float32, device=weight.device,
++        )
++        replace_parameter(layer, "weight", packed)
++        replace_parameter(layer, "weight_scale", scales)
++        replace_parameter(layer, "input_global_scale_inv", input_scale.reciprocal())
++        replace_parameter(layer, "alpha", input_scale * weight_scale)
++        self.kernel.process_weights_after_loading(layer)
++        self.release_requantization_source_weights(layer)
++        layer._already_called_process_weights_after_loading = True
++
++    def apply(self, layer, x, bias=None):
++        return self.kernel.apply_weights(layer, x, bias)
++
++
++class MistralNvfp4FusedMoE(ModelOptNvFp4FusedMoE):
++    def create_weights(self, layer, *args, **kwargs):
++        super().create_weights(layer, *args, **kwargs)
++        # The legacy RoutedExperts loader dispatches scales on `quant_method`.
++        for name, kind in (("w13_weight_scale", "block"), ("w2_weight_scale", "block"),
++                           ("w13_weight_scale_2", "tensor"), ("w2_weight_scale_2", "tensor"),
++                           ("w13_input_scale", "tensor"), ("w2_input_scale", "tensor")):
++            param = getattr(layer, name, None)
++            if param is not None and getattr(param, "quant_method", None) is None:
++                param.quant_method = kind
++
++    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
++        layer.w13_input_scale.data.fill_(1.0)
++        layer.w2_input_scale.data.fill_(1.0)
++        super().process_weights_after_loading(layer)
++        if os.environ.get("NEMO_B12X_DECODE") == "1":
++            self._init_b12x_decode(layer)
++
++    def _init_b12x_decode(self, layer):
++        from flashinfer.cute_dsl.utils import convert_sf_to_mma_layout
++        from flashinfer.fused_moe.cute_dsl.b12x_moe import B12xMoEWrapper
++        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
++        from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
++
++        if not (
++            self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTLASS
++            and layer.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
++            and self.moe.activation_clamped_relu2_limit == 16.0
++            and layer.expert_map is None
++            and not layer.apply_router_weight_on_input
++            and layer.global_num_experts == layer.w13_weight.shape[0]
++        ):
++            raise RuntimeError("Unsupported NemoChonk b12x decode configuration")
++
++        def mma(scales):
++            experts, rows, columns = scales.shape
++            return convert_sf_to_mma_layout(
++                scales.flatten(0, 1), m=rows, k=columns * 16, num_groups=experts,
++            )
++
++        self._b12x_scales = (mma(layer.w13_weight_scale), mma(layer.w2_weight_scale))
++        self._b12x_one = torch.ones((), device=layer.w13_weight.device)
++        self._b12x_decode = B12xMoEWrapper(
++            num_experts=layer.global_num_experts,
++            top_k=self.moe.experts_per_token,
++            hidden_size=layer.w2_weight.shape[1],
++            intermediate_size=layer.w13_weight.shape[1],
++            use_cuda_graph=True,
++            max_num_tokens=8,
++            activation="relu2",
++            source_format="modelopt_nvfp4",
++        )
++
++    def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
++        wrapper = getattr(self, "_b12x_decode", None)
++        if wrapper is None or not 1 <= x.shape[0] <= 8 or shared_experts is not None:
++            return super().apply(
++                layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input,
++            )
++
++        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import moe_dispatch
++
++        previous = moe_dispatch._FORCED_BACKEND
++        moe_dispatch._FORCED_BACKEND = "static"
++        try:
++            return wrapper.run(
++                x, layer.w13_weight, self._b12x_scales[0], layer.w2_weight,
++                self._b12x_scales[1], topk_ids.to(torch.int32), topk_weights,
++                w1_alpha=layer.w13_weight_scale_2, w2_alpha=layer.w2_weight_scale_2,
++                fc2_input_scale=self._b12x_one, input_global_scale=self._b12x_one,
++            )
++        finally:
++            moe_dispatch._FORCED_BACKEND = previous
++
++
++class MistralFp8Head(Fp8PtpcOnlineLinearMethod):
++    def apply_with_output_dtype(self, layer, hidden_states, bias, dtype):
++        logits = self.apply(layer, hidden_states).to(dtype)
++        return logits if bias is None else logits + bias.to(dtype)
++
++
++class MistralNvfp4RoutedExpertsConfig(QuantizationConfig):
++    def __init__(self, fp8_trunk: bool = True) -> None:
++        super().__init__()
++        self.fp8_trunk = fp8_trunk
++        self.fp8_head = os.environ.get("NEMO_FP8_HEAD", "1") == "1"
++        self.trunk = os.environ.get("NEMO_TRUNK", "fp8" if fp8_trunk else "bf16")
++        self.calibrate = os.environ.get("NEMO_CALIBRATE") == "1"
++        self.fp4_modules = (
++            json.loads(Path("/tuning/fp4-modules.json").read_text())
++            if self.trunk == "nvfp4" else {}
++        )
++        self.expert_config = ModelOptNvFp4Config(
++            quant_method="NVFP4", is_checkpoint_nvfp4_serialized=True
++        )
++
++    def get_name(self) -> Literal["mistral_nvfp4_routed_experts"]:
++        return "mistral_nvfp4_routed_experts"
++
++    def get_supported_act_dtypes(self) -> list[torch.dtype]:
++        return [torch.bfloat16]
++
++    @classmethod
++    def get_min_capability(cls) -> int:
++        return 89
++
++    @staticmethod
++    def get_config_filenames() -> list[str]:
++        return []
++
++    @classmethod
++    def from_config(cls, config: dict[str, Any]) -> "MistralNvfp4RoutedExpertsConfig":
++        return cls(fp8_trunk=config.get("fp8_trunk", True))
++
++    def get_quant_method(
++        self, layer: nn.Module, prefix: str
++    ) -> QuantizeMethodBase | None:
++        if isinstance(layer, RoutedExperts):
++            return MistralNvfp4FusedMoE(self.expert_config, layer.moe_config)
++        if isinstance(layer, ParallelLMHead):
++            return MistralFp8Head() if self.fp8_head else None
++        if isinstance(layer, LinearBase):
++            if (self.trunk != "bf16" or prefix.startswith("model.")) and not any(
++                part in ("vision_encoder", "vision_language_adapter")
++                for part in prefix.split(".")
++            ):
++                if prefix in self.fp4_modules:
++                    return MistralNvfp4Linear(self.fp4_modules[prefix])
++                if self.calibrate and TEXT_LAYER.search(prefix) and ".indexer." not in prefix:
++                    return CalibratingFp8Linear(prefix)
++                return Fp8PtpcOnlineLinearMethod()
++            return UnquantizedLinearMethod()
++        return None
+diff --git a/vllm/transformers_utils/configs/mistral.py b/vllm/transformers_utils/configs/mistral.py
+index dd534d6..576bec4 100644
+--- a/vllm/transformers_utils/configs/mistral.py
++++ b/vllm/transformers_utils/configs/mistral.py
+@@ -319,7 +319,14 @@ def drop_trunk_quantization_without_scales(
+ def _remap_mistral_quantization_args(config: dict, *, is_dsa: bool = False) -> dict:
+     if config.get("quantization"):
+         quantization = config.pop("quantization", {})
+-        if _is_ocp_mxfp8(quantization):
++        if (config.get("converted") or {}).get("PackNvfp4RoutedExperts") and (
++            quantization.get("routed_experts_qformat") == "nvfp4"
++        ):
++            config["quantization_config"] = {
++                "quant_method": "mistral_nvfp4_routed_experts",
++                "fp8_trunk": quantization.get("fp8_trunk", True),
++            }
++        elif _is_ocp_mxfp8(quantization):
+             if quantization.get("qformat_classif") is not None:
+                 raise NotImplementedError(
+                     "MXFP8 checkpoints with a quantized output head are not supported"
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 8dc1aaa..f01fb1c 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -18,6 +18,12 @@ instead of embedding feature-specific logic directly.
+ 
+ import functools
+ import gc
++import os
++
++if os.environ.get("NEMO_Q2_HEAD") == "1":
++    from nemo_q2_head import integration as nemo_q2
++else:
++    nemo_q2 = None
+ import time
+ from collections.abc import Generator, Iterable
+ from contextlib import AbstractContextManager, contextmanager, nullcontext
+@@ -1396,6 +1402,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             if self.encoder_cache is not None:
+                 self.encoder_cache.add_request(req_id, new_req_data.mm_features)
+ 
++            if nemo_q2 is not None:
++                if not hasattr(self, "_q2_safe_slots"):
++                    self._q2_safe_slots = {}
++                self._q2_safe_slots[req_index] = nemo_q2.eligible(sampling_params, new_req_data.lora_request, req_id)
+             self.model_state.add_request(req_index, new_req_data)
+             mrope_position_delta = self.model_state.get_mrope_position_delta(req_index)
+             if mrope_position_delta is not None:
+@@ -1816,7 +1826,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             logits = logits[:, : self.vocab_size]
+         else:
+             sample_hidden_states = hidden_states[input_batch.logits_indices]
+-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
++            if nemo_q2 is not None:
++                logits = nemo_q2.sample(self, sample_hidden_states, input_batch, grammar_output)
++            else:
++                logits = self.model_state.compute_sample_logits(sample_hidden_states)
+ 
+         if self.masked_token_ids is not None:
+             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
+diff --git a/vllm/v1/worker/gpu/sample/prompt_logprob.py b/vllm/v1/worker/gpu/sample/prompt_logprob.py
+index c5d99ac..51cd13d 100644
+--- a/vllm/v1/worker/gpu/sample/prompt_logprob.py
++++ b/vllm/v1/worker/gpu/sample/prompt_logprob.py
+@@ -2,6 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from collections.abc import Callable
+ from dataclasses import dataclass
++from pathlib import Path
++from uuid import uuid4
+ 
+ import numpy as np
+ import torch
+@@ -306,6 +308,20 @@ def compute_prompt_logprobs_with_chunking(
+         end_idx = start_idx + CHUNK_SIZE
+         # NOTE(woosuk): logits_fn can be slow because it involves all-gather.
+         prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
++        directory = Path("/tuning/record-to")
++        calibrating = Path("/tuning/calibrate").is_file()
++        if calibrating:
++            from vllm.models.mistral.mistral_large5.nvidia.nvfp4_routed_experts import (
++                save_calibration,
++            )
++
++            save_calibration()
++        if directory.is_file():
++            target = Path(directory.read_text())
++            if target.is_dir():
++                destination = target / uuid4().hex
++                np.save(str(destination) + "-logits.npy", prompt_logits.float().cpu().numpy())
++                np.save(str(destination) + "-ids.npy", prompt_token_ids[start_idx:end_idx].cpu().numpy())
+         vocab_size = prompt_logits.shape[-1]
+         requested_num = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
+         rows_per_topk = max(1, TOPK_MAX_ELEMENTS // (requested_num + 1))
+diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/config.py b/vllm/v1/worker/gpu/spec_decode/eagle/config.py
+index 03baf80..ace2dcd 100644
+--- a/vllm/v1/worker/gpu/spec_decode/eagle/config.py
++++ b/vllm/v1/worker/gpu/spec_decode/eagle/config.py
+@@ -24,6 +24,7 @@ def check_draft_lm_head_quantization(spec: SpeculativeConfig) -> None:
+         spec.draft_lm_head_quantization is not None
+         and draft is not None
+         and draft.head_dtype != draft.dtype
++        and draft.hf_config.model_type != "mistral_large5_mtp"
+     ):
+         raise ValueError(
+             "draft_lm_head_quantization needs the lm_head to run in the "
+diff --git a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py b/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
+index 8366abd..74349f9 100644
+--- a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
+@@ -1,16 +1,82 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import copy
++import json
++import os
++from dataclasses import replace
++from pathlib import Path
++
++import torch
+ import torch.nn as nn
+ 
++from vllm.logger import init_logger
++from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
++from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+ from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
+     TargetDependentARSpeculator,
+ )
+ 
++logger = init_logger(__name__)
++
++
++class ReducedDraftHead(nn.Module):
++    @torch.no_grad()
++    def __init__(self, model: nn.Module, path: str) -> None:
++        from vllm.model_executor.kernels.linear.fp8.cutlass import CutlassFp8LinearKernel
++        from vllm.models.mistral.mistral_large5.nvidia.nvfp4_routed_experts import (
++            MistralFp8Head,
++        )
++
++        super().__init__()
++        head = model.lm_head
++        method = head.quant_method
++        kernel = getattr(method, "fp8_linear", None)
++        if head.tp_size != 1 or not isinstance(method, MistralFp8Head) or not isinstance(
++            kernel, CutlassFp8LinearKernel
++        ):
++            raise ValueError("NEMO_DRAFT_VOCAB requires the single-GPU CUTLASS FP8 MTP head")
++        self.vocab_size = model.config.vocab_size
++        self.processor = model.logits_processor
++        ids = json.loads(Path(path).read_text())
++        if (
++            not isinstance(ids, list)
++            or not 0 < len(ids) < self.vocab_size
++            or len(ids) % 16 != 0
++            or any(type(token) is not int or not 0 <= token < self.vocab_size for token in ids)
++            or len(set(ids)) != len(ids)
++            or kernel.logical_output_size < self.vocab_size
++            or head.weight_scale.numel() != head.weight.shape[1]
++        ):
++            raise ValueError("Invalid NEMO_DRAFT_VOCAB IDs or incompatible FP8 weights")
++        ids = torch.tensor(sorted(ids), dtype=torch.long, device=head.weight.device)
++        self.register_buffer("token_ids", ids, persistent=False)
++        weight = head.weight.detach().t().view(torch.uint8).index_select(0, ids)
++        self.register_buffer("weight", weight.contiguous().view(head.weight.dtype).t(), persistent=False)
++        self.register_buffer("weight_scale", head.weight_scale.detach().index_select(0, ids).contiguous(), persistent=False)
++        self.quant_method = copy.copy(method)
++        self.quant_method.fp8_linear = type(kernel)(
++            replace(kernel.config, weight_shape=(len(ids), kernel.config.weight_shape[1])),
++            kernel.layer_param_names,
++        )
++        self.input_scale = getattr(head, "input_scale", None)
++        self.input_scale_ub = getattr(head, "input_scale_ub", None)
++        self.tp_size = 1
++        logger.info("Enabled reduced FP8 MTP head: %d/%d tokens", len(ids), self.vocab_size)
++
++    def subset_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.processor(self, hidden_states)
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        logits = self.subset_logits(hidden_states)
++        full_logits = logits.new_full((*logits.shape[:-1], self.vocab_size), -torch.inf)
++        return full_logits.index_copy_(-1, self.token_ids, logits)
++
+ 
+ class MTPSpeculator(TargetDependentARSpeculator):
+     share_mtp_topk_indices: bool = False
++    reduced_head: ReducedDraftHead | None = None
+ 
+     def load_draft_model(
+         self,
+@@ -18,6 +84,9 @@ class MTPSpeculator(TargetDependentARSpeculator):
+         target_attn_layer_names: set[str],
+     ) -> nn.Module:
+         draft_model = load_eagle_model(target_model, self.vllm_config)
++        vocab_path = os.environ.get("NEMO_DRAFT_VOCAB")
++        if vocab_path:
++            self.reduced_head = ReducedDraftHead(draft_model, vocab_path)
+         if hasattr(draft_model.model, "set_prefill_rows"):
+             # bind before capture; replay reads the indices updated in place
+             # by prepare_prefill_inputs, including rejected and padded rows.
+@@ -39,6 +108,31 @@ class MTPSpeculator(TargetDependentARSpeculator):
+         )
+         return draft_model
+ 
++    def compute_draft_logits(self, hidden_states: torch.Tensor, spec_step_idx: int) -> torch.Tensor:
++        if self.reduced_head is not None:
++            return self.reduced_head(hidden_states)
++        return super().compute_draft_logits(hidden_states, spec_step_idx)
++
++    def sample_draft(
++        self,
++        hidden_states: torch.Tensor,
++        sample_src_positions: torch.Tensor,
++        idx_mapping: torch.Tensor,
++        temperature: torch.Tensor,
++        seeds: torch.Tensor,
++        draft_step: torch.Tensor,
++        draft_logits: DraftLogitsCache | None,
++        spec_step_idx: int = 0,
++        num_steps: int = 1,
++    ) -> torch.Tensor:
++        if self.reduced_head is not None and draft_logits is None and self.acceptance_estimator is None:
++            indices = greedy_argmax(self.reduced_head.subset_logits(hidden_states))
++            return self.reduced_head.token_ids[indices]
++        return super().sample_draft(
++            hidden_states, sample_src_positions, idx_mapping, temperature, seeds,
++            draft_step, draft_logits, spec_step_idx, num_steps,
++        )
++
+     def on_prefill_begin(self, num_reqs: int) -> None:
+         # Step 0 computes its own top-k. Unconditional, so a step that died
+         # midway cannot leave reuse mode on.

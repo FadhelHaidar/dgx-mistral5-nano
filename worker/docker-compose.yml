@@ -1,0 +1,73 @@
+services:
+  vllm-nemochonk-worker:
+    image: vllm-nemochonk-nvfp4:sm121-local
+    container_name: vllm-nemochonk-worker
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    security_opt:
+      - seccomp:unconfined
+    cap_add:
+      - IPC_LOCK
+      - SYS_PTRACE
+    devices:
+      - /dev/infiniband:/dev/infiniband
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - VLLM_HOST_IP=${WORKER_IP:?Set WORKER_IP in .env}
+      - RAY_NODE_IP_ADDRESS=${WORKER_IP:?Set WORKER_IP in .env}
+      - RAY_OVERRIDE_NODE_IP_ADDRESS=${WORKER_IP:?Set WORKER_IP in .env}
+      - UCX_NET_DEVICES=enp1s0f1np1
+      - NCCL_SOCKET_IFNAME=enp1s0f1np1
+      - GLOO_SOCKET_IFNAME=enp1s0f1np1
+      - TP_SOCKET_IFNAME=enp1s0f1np1
+      - NCCL_IB_HCA=rocep1s0f1,roceP2p1s0f1
+      - NCCL_IB_DISABLE=0
+      - NCCL_BUFFSIZE=1048576
+      - NCCL_MAX_CTAS=8
+      - RAY_memory_monitor_refresh_ms=0
+      - RAY_AUTH_MODE=disabled
+      - VLLM_MISTRAL_FUSED_AR_WIDE_RESIDUAL=0
+      - VLLM_WORKER_MULTIPROC_METHOD=spawn
+      - VLLM_ENGINE_READY_TIMEOUT_S=3600
+      - PYTORCH_ALLOC_CONF=expandable_segments:True,per_process_memory_fraction:0.82
+      # sojufx recipe knobs (keep identical on head and worker)
+      - NEMO_TRUNK=${NEMO_TRUNK:-nvfp4}
+      - NEMO_FP8_HEAD=${NEMO_FP8_HEAD:-1}
+      - NEMO_CALIBRATE=0
+      - NEMO_B12X_DECODE=${NEMO_B12X_DECODE:-0}
+      - NEMO_Q2_HEAD=0
+      # TP-safe Florian ports
+      - VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT=1
+      - VLLM_ML5_GDP_PREFILL_FUSE=1
+      - VLLM_ML5_GDP_PREFILL_ZERO_COPY=1
+      - VLLM_PARSER_DROP_INFO_CACHE=1
+      - VLLM_ML5_MTP_SLICE_ROWS=1
+      - VLLM_ML5_MOE_ADAPTIVE_TOPK=${VLLM_ML5_MOE_ADAPTIVE_TOPK:-1}
+      - VLLM_ML5_MOE_TOPK_MIN=6
+      - VLLM_ML5_MOE_TOPK_CUM_MASS=0.90
+      - VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS=0,1,27
+    volumes:
+      - ${HOME}/.cache/huggingface:/root/.cache/huggingface
+      - ${HOME}/.cache/flashinfer:/root/.cache/flashinfer
+      - ${HOME}/.cache/vllm:/root/.cache/vllm
+      - ${HOME}/.triton:/root/.triton
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        exec ray start \
+          --address=${HEAD_IP:?Set HEAD_IP in .env}:${RAY_PORT:-6379} \
+          --node-ip-address=${WORKER_IP:?Set WORKER_IP in .env} \
+          --num-gpus=1 \
+          --disable-usage-stats \
+          --block
