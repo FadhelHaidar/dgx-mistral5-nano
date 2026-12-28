@@ -135,7 +135,7 @@ HEAD_HOST=dgx-1 WORKER_HOST=dgx-2 bash nemochonk.sh status
 HEAD_HOST=dgx-1 WORKER_HOST=dgx-2 bash nemochonk.sh stop
 ```
 
-Optional overrides: `HEAD_HOST` (empty for local), `WORKER_HOST` (`dgx-2`), and `REMOTE_DIR` (`~/nemochonk-nano-cluster`) in the environment; `API_HOST` (`0.0.0.0`), `API_PORT` (`8000`), `RAY_PORT` (`6379`), `DRAFT_SAMPLING` (`probabilistic` or `greedy`), `NEMO_PROMPT_GATE` (`1`), `NEMO_DECODE_GATE` (`1`), and `HF_TOKEN` in `.env` or the environment.
+Optional overrides: `HEAD_HOST` (empty for local), `WORKER_HOST` (`dgx-2`), and `REMOTE_DIR` (`~/nemochonk-nano-cluster`) in the environment; `API_HOST` (`0.0.0.0`), `API_PORT` (`8000`), `RAY_PORT` (`6379`), `MAX_NUM_SEQS` (`16`), `DRAFT_SAMPLING` (`probabilistic` or `greedy`), `NEMO_PROMPT_GATE` (`1`), `NEMO_DECODE_GATE` (`1`), and `HF_TOKEN` in `.env` or the environment.
 
 <details>
 <summary>Manual Docker Compose commands</summary>
@@ -205,8 +205,20 @@ Some upstream single-node optimizations (`NEMO_Q2_HEAD=1`, `NEMO_DRAFT_VOCAB`, `
 | --- | --- | --- | --- |
 | `1× DGX Spark` (`TP=1`, `MTP=1`, sparse experts + overlap) | **91.9 / 91.6 tok/s** (code / prose) | **204.0 / 204.6 tok/s** | Published by `sojufx` (`5e348e7`, pre-`6da1891` router/drafter fixes) |
 | `1× DGX Spark` (`TP=1`, `MTP=1`, FlashInfer CUTLASS) | **76.1 / 73.3 tok/s** (code / prose) | **170.3 / 165.1 tok/s** | Published by `sojufx` (`50c9389`) |
-| `2× DGX Spark` (`TP=2`, `MTP=1`) | **~80 / ~75 tok/s** (code / prose) | Measure with GuideLLM | Verified `C=1` on `50c9389` base; re-benchmark after rebuild |
+| `2× DGX Spark` (`TP=2`, `MTP=1`, `6da1891` + prefix cache) | **84.1 output tok/s** (`84.2–87.5` per-cat) | **217.7 output tok/s** (`317.4` at `C=8`) | Verified with GuideLLM mixed-ramp (`0` errors / `303` reqs) |
 | `2× DGX Spark` (`2 × TP=1` behind load balancer) | ~91 tok/s (single) | ~400+ tok/s at `C=8` (estimated) | Uses full `TP=1` `sojufx` stack |
+
+### Measured `TP=2` Ramp (`6da1891`, `--max-num-seqs 8`)
+
+GuideLLM mixed workload (`chat`, `coding`, `document`) against `/v1/chat/completions` (`nemochonk-nano-nvfp4`, `0` errors across `303` requests). At `c=16`, `--max-num-seqs 8` queued 8 requests (`ttft_p50` rose to `48.0 s` while `itl_p95` stayed flat at `26.0 ms`); [`head/docker-compose.yml`](head/docker-compose.yml) now defaults to `MAX_NUM_SEQS=16` to avoid that cap.
+
+| Concurrency | Requests (`ok`/`err`) | Server Output tok/s | `ttft_p50` | `tpot_p50` | `itl_p95` | Prefix Cache |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `c=1` | `23 / 0` | **84.1** | `112 ms` | `11.8 ms` | `12.4 ms` | — |
+| `c=2` | `37 / 0` | **140.7** | `139 ms` | `14.1 ms` | `15.0 ms` | `53%` |
+| `c=4` | `60 / 0` | **217.7** | `152 ms` | `18.3 ms` | `19.0 ms` | `93%` |
+| `c=8` | `87 / 0` | **317.4** | `203 ms` | `25.3 ms` | `26.3 ms` | `93%` |
+| `c=16` | `96 / 0` | **319.7** | `47,994 ms` | `38.2 ms` | `26.0 ms` | `92%` |
 
 ---
 

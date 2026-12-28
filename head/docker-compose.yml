@@ -91,7 +91,7 @@ services:
           --mm-encoder-attn-backend TORCH_SDPA \
           --max-model-len 1048576 \
           --gpu-memory-utilization 0.70 \
-          --max-num-seqs 8 \
+          --max-num-seqs ${MAX_NUM_SEQS:-16} \
           --enable-flashinfer-autotune \
           --prefix-cache-retention-interval None \
           --prefix-match-unit 64 \
