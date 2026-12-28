@@ -199,7 +199,7 @@ LLM_TOKENIZER=mistralai/NemoChonk-Nano-95B-A7B-Preview
 
 ### Throughput Comparison
 
-Some upstream single-node optimizations (`NEMO_Q2_HEAD=1`, `NEMO_DRAFT_VOCAB`, `NEMO_MOE4=1`, `NEMO_OVERLAP=1`, and 24-head fused GDP kernels) need `TP=1` and stay off at `TP=2`. The TP-safe upstream updates from `6da1891` (`prompt-reading.diff`, `drafter-shortcut.diff`, `decode-router.diff`, FlashInfer autotune, and `draft_sample_method`) are enabled.
+Some upstream single-node optimizations (`NEMO_Q2_HEAD=1`, `NEMO_DRAFT_VOCAB`, `NEMO_MOE4=1`, `NEMO_OVERLAP=1`, and 24-head fused GDP kernels) need `TP=1` and stay off at `TP=2`. The TP-safe upstream updates from `6da1891` (`prompt-reading.diff`, `drafter-shortcut.diff`, `decode-router.diff`, FlashInfer autotune, and `draft_sample_method`) are enabled, along with shared-prefix checkpointing from `sojufx`'s Lean recipe (`--prefix-cache-retention-interval None`, `--prefix-match-unit 64`, `--enable-mamba-shared-prefix-checkpoint`) for multi-turn agentic, data-analysis, and coding sessions.
 
 | Topology | `C=1` Throughput | `C=4` Aggregate | Status |
 | --- | --- | --- | --- |

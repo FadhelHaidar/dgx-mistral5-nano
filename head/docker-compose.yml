@@ -93,6 +93,9 @@ services:
           --gpu-memory-utilization 0.70 \
           --max-num-seqs 8 \
           --enable-flashinfer-autotune \
+          --prefix-cache-retention-interval None \
+          --prefix-match-unit 64 \
+          --enable-mamba-shared-prefix-checkpoint \
           --enable-prompt-tokens-details \
           --speculative-config '{"method": "mtp", "num_speculative_tokens": 1, "draft_sample_method": "${DRAFT_SAMPLING:-probabilistic}"}' \
           --reasoning-parser mistral \
