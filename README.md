@@ -26,7 +26,7 @@ NVIDIA Sync assigns the node names `dgx-1` and `dgx-2` during cluster setup.
 | [`build-image.sh`](build-image.sh) | Build `vllm-nemochonk-nvfp4:sm121-local` on `dgx-1` and copy it to `dgx-2` |
 | [`head/docker-compose.yml`](head/docker-compose.yml) | Head service (`vllm-nemochonk-head`) for `dgx-1` |
 | [`worker/docker-compose.yml`](worker/docker-compose.yml) | Worker service (`vllm-nemochonk-worker`), copied to `dgx-2` on start |
-| [`vllm-build/`](vllm-build/) | Custom vLLM Docker build context, patches, `moe4/` sparse kernel (`TP=1`), FlashInfer scripts, and tuning files |
+| [`vllm-build/`](vllm-build/) | Custom vLLM Docker build context, patches (including `tp2-optimizations.diff`), dual-`MID` `moe4/` sparse kernel, FlashInfer scripts, and tuning files |
 
 ---
 
@@ -135,7 +135,7 @@ HEAD_HOST=dgx-1 WORKER_HOST=dgx-2 bash nemochonk.sh status
 HEAD_HOST=dgx-1 WORKER_HOST=dgx-2 bash nemochonk.sh stop
 ```
 
-Optional overrides: `HEAD_HOST` (empty for local), `WORKER_HOST` (`dgx-2`), and `REMOTE_DIR` (`~/nemochonk-nano-cluster`) in the environment; `API_HOST` (`0.0.0.0`), `API_PORT` (`8000`), `RAY_PORT` (`6379`), `MAX_NUM_SEQS` (`16`), `DRAFT_SAMPLING` (`probabilistic` or `greedy`), `NEMO_PROMPT_GATE` (`1`), `NEMO_DECODE_GATE` (`1`), and `HF_TOKEN` in `.env` or the environment.
+Optional overrides: `HEAD_HOST` (empty for local), `WORKER_HOST` (`dgx-2`), and `REMOTE_DIR` (`~/nemochonk-nano-cluster`) in the environment; `API_HOST` (`0.0.0.0`), `API_PORT` (`8000`), `RAY_PORT` (`6379`), `MAX_NUM_SEQS` (`16`), `DRAFT_SAMPLING` (`probabilistic` or `greedy`), `NEMO_B12X_DECODE` (`1`), `NEMO_MOE4` (`1`), `NEMO_KEEP_ROWS` (`14`), `NEMO_MEMORY_CAP` (`0.82`), `NEMO_OVERLAP` (`1`), `NEMO_OVERLAP_PRIORITY` (`experts`), `NEMO_PROMPT_GATE` (`1`), `NEMO_DECODE_GATE` (`1`), `VLLM_ML5_FAST_GDP_DECODE` (`1`), `VLLM_ML5_GDP_DECODE_FUSE_GATES` (`1`), `VLLM_ML5_GDP_PREFILL_PACK_QK` (`1`), `VLLM_ML5_GDP_PREFILL_CONV_PACK` (`1`), and `HF_TOKEN` in `.env` or the environment.
 
 <details>
 <summary>Manual Docker Compose commands</summary>
@@ -199,7 +199,7 @@ LLM_TOKENIZER=mistralai/NemoChonk-Nano-95B-A7B-Preview
 
 ### Throughput Comparison
 
-Some upstream single-node optimizations (`NEMO_Q2_HEAD=1`, `NEMO_DRAFT_VOCAB`, `NEMO_MOE4=1`, `NEMO_OVERLAP=1`, and 24-head fused GDP kernels) need `TP=1` and stay off at `TP=2`. The TP-safe upstream updates from `6da1891` (`prompt-reading.diff`, `drafter-shortcut.diff`, `decode-router.diff`, FlashInfer autotune, and `draft_sample_method`) are enabled, along with shared-prefix checkpointing from `sojufx`'s Lean recipe (`--prefix-cache-retention-interval None`, `--prefix-match-unit 64`, `--enable-mamba-shared-prefix-checkpoint`) for multi-turn agentic, data-analysis, and coding sessions.
+`NEMO_Q2_HEAD=1` and `NEMO_DRAFT_VOCAB` still require `TP=1` and stay off at `TP=2`. The other `sojufx` `6da1891` optimizations are enabled at `TP=2` via [`vllm-build/patches/tp2-optimizations.diff`](vllm-build/patches/tp2-optimizations.diff) and dual-`MID` [`vllm-build/moe4/`](vllm-build/moe4/): `NEMO_MOE4=1` (`MID=2048`), `NEMO_OVERLAP=1` (with `side_all_reduce_max_tokens=0` so NCCL stays on the main stream), `NEMO_B12X_DECODE=1` (for the MTP drafter layer), 12-head fused GDP decode/prefill kernels, `prompt-reading.diff`, `drafter-shortcut.diff`, `decode-router.diff`, FlashInfer autotune, `draft_sample_method`, and shared-prefix checkpointing from `sojufx`'s Lean recipe (`--prefix-cache-retention-interval None`, `--prefix-match-unit 64`, `--enable-mamba-shared-prefix-checkpoint`).
 
 | Topology | `C=1` Throughput | `C=4` Aggregate | Status |
 | --- | --- | --- | --- |
@@ -237,7 +237,8 @@ GuideLLM mixed workload (`chat`, `coding`, `document`) against `/v1/chat/complet
 | Unknown `PackNvfp4RoutedExperts` error | Wrong vLLM image instead of [`vllm-build/`](vllm-build/). | Rebuild with `bash build-image.sh`. |
 | MoE falls back to `humming` | Patch sets `--moe-backend auto` to `humming` on SM120/121. | Keep `--moe-backend flashinfer_cutlass` on head. |
 | `NEMO_TRUNK=nvfp4` error at `TP=2` | Trunk quantization was tuned for `TP=1`. | Set `NEMO_TRUNK=fp8` on both nodes, or run two `TP=1` containers. |
-| `NEMO_DRAFT_VOCAB`, `DecodeHead`, or `moe4` shape assertion | Those options hardcode `TP=1` shapes. | Keep `NEMO_Q2_HEAD=0`, `NEMO_MOE4=0`, `NEMO_OVERLAP=0`, and leave `NEMO_DRAFT_VOCAB` unset. |
+| `NEMO_DRAFT_VOCAB` or `DecodeHead` assertion | Those two options still hardcode `TP=1` vocab shapes. | Keep `NEMO_Q2_HEAD=0` and leave `NEMO_DRAFT_VOCAB` unset. |
+| `moe4` cosine/expand error, `b12x` error, or side-stream hang at `TP=2` | First-run issue with a newly ported `TP=2` optimization. | Rebuild to pick up `libnemo_moe4_2048.so`, or bisect in `.env` by setting `NEMO_OVERLAP=0`, `NEMO_MOE4=0`, `NEMO_B12X_DECODE=0`, or `VLLM_ML5_FAST_GDP_DECODE=0`. |
 | `cudaErrorUnsupportedPtxVersion` | FlashAttention wheel targets CUDA 13.2 PTX. | Keep `--mm-encoder-attn-backend TORCH_SDPA`. |
 | `400 Bad Request` on `reasoning_effort` | Only `low`, `high`, and `max` are valid. | Use `low`, `high`, or `max` and remove `enable_thinking: false`. |
 | Poor or repetitive output | Server does not apply `min_p` by default. | Send `temperature=1.0`, `top_p=1.0`, and `min_p=0.005`. |

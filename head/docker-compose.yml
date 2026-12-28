@@ -35,18 +35,25 @@ services:
       - VLLM_ENGINE_READY_TIMEOUT_S=3600
       - PYTORCH_ALLOC_CONF=expandable_segments:True,per_process_memory_fraction:0.82
       # sojufx recipe knobs (keep identical on head and worker)
-      # Note: NEMO_Q2_HEAD, NEMO_DRAFT_VOCAB, NEMO_MOE4, and NEMO_OVERLAP hard-require TP=1 and must stay off at TP=2.
+      # Note: NEMO_Q2_HEAD and NEMO_DRAFT_VOCAB still require TP=1 and stay off at TP=2.
       - NEMO_TRUNK=${NEMO_TRUNK:-nvfp4}
       - NEMO_FP8_HEAD=${NEMO_FP8_HEAD:-1}
       - NEMO_CALIBRATE=0
-      - NEMO_B12X_DECODE=${NEMO_B12X_DECODE:-0}
+      - NEMO_B12X_DECODE=${NEMO_B12X_DECODE:-1}
       - NEMO_Q2_HEAD=0
-      - NEMO_MOE4=0
-      - NEMO_OVERLAP=0
+      - NEMO_MOE4=${NEMO_MOE4:-1}
+      - NEMO_KEEP_ROWS=${NEMO_KEEP_ROWS:-14}
+      - NEMO_MEMORY_CAP=${NEMO_MEMORY_CAP:-0.82}
+      - NEMO_OVERLAP=${NEMO_OVERLAP:-1}
+      - NEMO_OVERLAP_PRIORITY=${NEMO_OVERLAP_PRIORITY:-experts}
       - NEMO_PROMPT_GATE=${NEMO_PROMPT_GATE:-1}
       - NEMO_DECODE_GATE=${NEMO_DECODE_GATE:-1}
       - VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/root/.cache/flashinfer/autotune
-      # TP-safe Florian ports
+      # TP-safe Florian / GDP ports (12-head TP=2 support added in tp2-optimizations.diff)
+      - VLLM_ML5_FAST_GDP_DECODE=${VLLM_ML5_FAST_GDP_DECODE:-1}
+      - VLLM_ML5_GDP_DECODE_FUSE_GATES=${VLLM_ML5_GDP_DECODE_FUSE_GATES:-1}
+      - VLLM_ML5_GDP_PREFILL_PACK_QK=${VLLM_ML5_GDP_PREFILL_PACK_QK:-1}
+      - VLLM_ML5_GDP_PREFILL_CONV_PACK=${VLLM_ML5_GDP_PREFILL_CONV_PACK:-1}
       - VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT=1
       - VLLM_ML5_GDP_PREFILL_FUSE=1
       - VLLM_ML5_GDP_PREFILL_ZERO_COPY=1

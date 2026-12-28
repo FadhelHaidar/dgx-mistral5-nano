@@ -54,6 +54,7 @@ git -C "$ENGINE_DIR" apply "$BUILD_DIR/patches/expert-overlap.diff"
 git -C "$ENGINE_DIR" apply "$BUILD_DIR/patches/prompt-reading.diff"
 git -C "$ENGINE_DIR" apply "$BUILD_DIR/patches/drafter-shortcut.diff"
 git -C "$ENGINE_DIR" apply "$BUILD_DIR/patches/decode-router.diff"
+git -C "$ENGINE_DIR" apply "$BUILD_DIR/patches/tp2-optimizations.diff"
 
 echo "[2/3] Building $FINAL_TAG (~20-30 min on DGX Spark)..."
 docker build ${BASE_IMAGE:+--build-arg BASE_IMAGE="$BASE_IMAGE"} \

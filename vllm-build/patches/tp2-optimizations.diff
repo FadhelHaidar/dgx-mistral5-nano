@@ -1,0 +1,163 @@
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp.py b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+index 87fa984..4f67b06 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp.py
+@@ -1613,14 +1613,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
+             metadata.num_prefills
+             and envs.VLLM_ML5_GDP_PREFILL_CONV_PACK
+             and not self.prefills_in_cudnn
+-            and (
+-                self.local_k_heads,
+-                self.local_v_heads,
+-                self.num_householder,
+-                self.head_k_dim,
+-                self.head_v_dim,
+-            )
+-            == (24, 24, 3, 128, 64)
++            and self.local_k_heads == self.local_v_heads
++            and self.local_k_heads in (12, 24)
++            and (self.num_householder, self.head_k_dim, self.head_v_dim)
++            == (3, 128, 64)
+         ):
+             packed_qkv = conv_pack_prefill(mixed_qkv, conv_weight, conv_state, metadata)
+         if metadata.num_prefills and packed_qkv is None:
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp_decode_triton.py b/vllm/models/mistral/mistral_large5/nvidia/gdp_decode_triton.py
+index fb7137e..9a65007 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp_decode_triton.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp_decode_triton.py
+@@ -124,7 +124,7 @@ def try_gdp_decode_triton(
+     heads = q.shape[1] if q.ndim == 3 else 0
+     if a_log is not None:
+         if (
+-            heads not in (24, 32, 64)
++            heads not in (12, 24, 32, 64)
+             or dt_bias is None
+             or a_log.shape != (heads,)
+             or dt_bias.shape != (heads,)
+@@ -138,7 +138,7 @@ def try_gdp_decode_triton(
+             )
+         ):
+             return False
+-    elif heads != 24 or g.dtype != torch.float32 or beta.dtype != torch.float32:
++    elif heads not in (12, 24) or g.dtype != torch.float32 or beta.dtype != torch.float32:
+         return False
+     if (
+         q.shape != (num_tokens, heads, key_dim)
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_conv_pack.py b/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_conv_pack.py
+index 42bd2b4..6fdee68 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_conv_pack.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_conv_pack.py
+@@ -116,14 +116,20 @@ def conv_pack_prefill(
+     starts = metadata.non_spec_query_start_loc
+     has_state = metadata.has_initial_state
+     tiles = (metadata.nums_dict or {}).get(8)
++    row_width = KEY_DIM + UPDATES * (KEY_DIM + VALUE_DIM)
++    if x.ndim != 2 or x.shape[1] % row_width != 0:
++        return None
++    heads = x.shape[1] // row_width
++    channels = heads * row_width
+     if (
+-        metadata.num_decode_tokens
++        heads not in (12, 24)
++        or metadata.num_decode_tokens
+         or envs.VLLM_BATCH_INVARIANT
+         or USE_DEFAULT_FLA_NORM
+-        or x.shape[1] != CHANNELS
++        or x.shape[1] != channels
+         or x.stride(1) != 1
+-        or weight.shape != (CHANNELS, 4)
+-        or state.shape[1] != CHANNELS
++        or weight.shape != (channels, 4)
++        or state.shape[1] != channels
+         or state.shape[2] < 3
+         or x.dtype != torch.bfloat16
+         or state.dtype != x.dtype
+@@ -142,10 +148,10 @@ def conv_pack_prefill(
+         return None
+ 
+     n = x.shape[0]
+-    q = x.new_empty(1, n, HEADS, KEY_DIM)
+-    k = x.new_empty(1, n * UPDATES, HEADS, KEY_DIM)
+-    v = x.new_empty(1, n * UPDATES, HEADS, VALUE_DIM)
+-    _conv_pack_kernel[(tiles["tot"], HEADS * (1 + 2 * UPDATES))](
++    q = x.new_empty(1, n, heads, KEY_DIM)
++    k = x.new_empty(1, n * UPDATES, heads, KEY_DIM)
++    v = x.new_empty(1, n * UPDATES, heads, VALUE_DIM)
++    _conv_pack_kernel[(tiles["tot"], heads * (1 + 2 * UPDATES))](
+         x,
+         weight,
+         state,
+@@ -161,7 +167,7 @@ def conv_pack_prefill(
+         *weight.stride(),
+         *state.stride(),
+         slots.stride(0),
+-        HEADS,
++        heads,
+         UPDATES,
+         KEY_DIM,
+         VALUE_DIM,
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_prep.py b/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_prep.py
+index 3b6671d..8c88df3 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_prep.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_prep.py
+@@ -88,8 +88,11 @@ def pack_prefill_qkv(
+ ):
+     """Pack supported GDP inputs, optionally including unnormalized values."""
+     num_tokens = q.shape[0]
++    heads = q.shape[1] if q.ndim == 3 else 0
++    if heads not in (12, 24):
++        return None
+     if v is not None and (
+-        v.shape != (num_tokens, HEADS, UPDATES, VALUE_DIM)
++        v.shape != (num_tokens, heads, UPDATES, VALUE_DIM)
+         or v.stride(-1) != 1
+         or v.dtype != q.dtype
+         or v.device != q.device
+@@ -99,8 +102,8 @@ def pack_prefill_qkv(
+         envs.VLLM_BATCH_INVARIANT
+         or USE_DEFAULT_FLA_NORM
+         or num_tokens < MIN_TOKENS
+-        or q.shape != (num_tokens, HEADS, KEY_DIM)
+-        or k.shape != (num_tokens, HEADS, UPDATES, KEY_DIM)
++        or q.shape != (num_tokens, heads, KEY_DIM)
++        or k.shape != (num_tokens, heads, UPDATES, KEY_DIM)
+         or q.dtype != torch.bfloat16
+         or k.dtype != torch.bfloat16
+         or q.stride(-1) != 1
+@@ -109,7 +112,7 @@ def pack_prefill_qkv(
+         or not current_platform.is_device_capability(121)
+     ):
+         return None
+-    return _pack_qk(q, k, v, compact_q=compact_q)
++    return _pack_qk(q, k, v, heads=heads, compact_q=compact_q)
+ 
+ 
+ def _pack_qk(
+@@ -117,21 +120,22 @@ def _pack_qk(
+     k: torch.Tensor,
+     v: torch.Tensor | None = None,
+     *,
++    heads: int = HEADS,
+     compact_q: bool = False,
+ ):
+     num_tokens = q.shape[0]
+     num_queries = num_tokens if compact_q else num_tokens * UPDATES
+-    q_out = q.new_empty(1, num_queries, HEADS, KEY_DIM)
+-    k_out = k.new_empty(1, num_tokens * UPDATES, HEADS, KEY_DIM)
++    q_out = q.new_empty(1, num_queries, heads, KEY_DIM)
++    k_out = k.new_empty(1, num_tokens * UPDATES, heads, KEY_DIM)
+     v_out = (
+-        None if v is None else v.new_empty(1, num_tokens * UPDATES, HEADS, VALUE_DIM)
++        None if v is None else v.new_empty(1, num_tokens * UPDATES, heads, VALUE_DIM)
+     )
+     v_strides = (0, 0, 0) if v is None else v.stride()[:3]
+-    num_rows = num_tokens * UPDATES * HEADS
++    num_rows = num_tokens * UPDATES * heads
+     _pack_prefill_qk_kernel[(triton.cdiv(num_rows, _BLOCK_ROWS),)](
+         q, k, q_out, k_out, v, v_out, *v_strides, num_rows,
+         q.stride(0), q.stride(1), k.stride(0), k.stride(1), k.stride(2), _EPS,
+-        HEADS=HEADS, UPDATES=UPDATES, KEY_DIM=KEY_DIM, BLOCK_ROWS=_BLOCK_ROWS,
++        HEADS=heads, UPDATES=UPDATES, KEY_DIM=KEY_DIM, BLOCK_ROWS=_BLOCK_ROWS,
+         VALUE_DIM=VALUE_DIM, COMPACT_Q=compact_q,
+         num_warps=_NUM_WARPS,
+     )  # fmt: skip

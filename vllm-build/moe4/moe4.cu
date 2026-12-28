@@ -15,9 +15,13 @@
 #ifndef NP
 #define NP 512
 #endif
+#ifndef MID_SIZE
+#define MID_SIZE 4096
+#endif
 namespace {
-constexpr int LAT = 768, MID = 4096, TOPK = 10, MAX_T = 8, SLOTS = MAX_T * TOPK, P_MAX = 4;
+constexpr int LAT = 768, MID = MID_SIZE, TOPK = 10, MAX_T = 8, SLOTS = MAX_T * TOPK, P_MAX = 4;
 constexpr int PART = NP, PARTS = MID / PART, GROUP = 32;   // a block owns NP middle neurons, in groups of 32
+static_assert(MID % PART == 0 && MID % 256 == 0, "MID must be divisible by PART and 256");
 constexpr int COL = LAT / 2, GROUP_BYTES = (1 + GROUP) * COL; // scale column, then 32 code columns
 constexpr float H_SCALE = 128.0f;   // activations are at most 256, so scaled ones fit FP16
 

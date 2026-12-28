@@ -4,20 +4,23 @@ import os
 
 import torch
 
-EXPERTS, MID, LAT, TOPK = 512, 4096, 768, 10
-_lib = _scratch = _rows = _used = None
+EXPERTS, LAT, TOPK = 512, 768, 10
+_SUPPORTED_MIDS = (4096, 2048)
+_libs = {}
+_scratch = _scratch_mid = _rows = _used = None
 _loaded = []
 KEEP_ROWS = int(os.environ.get("NEMO_KEEP_ROWS", "0"))  # layers whose row-major copy stays in memory for prompts
 
 
-def _library():
-    global _lib
-    if _lib is None:
-        _lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "libnemo_moe4.so"))
-        _lib.nemo_moe4_run.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_int, ctypes.c_void_p]
-        _lib.nemo_moe4_expand.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_void_p]
-        _lib.nemo_moe4_scratch_bytes.restype = ctypes.c_long
-    return _lib
+def _library(mid):
+    if mid not in _libs:
+        name = "libnemo_moe4.so" if mid == 4096 else f"libnemo_moe4_{mid}.so"
+        lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), name))
+        lib.nemo_moe4_run.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_int, ctypes.c_void_p]
+        lib.nemo_moe4_expand.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_void_p]
+        lib.nemo_moe4_scratch_bytes.restype = ctypes.c_long
+        _libs[mid] = lib
+    return _libs[mid]
 
 
 def _unswizzle(scale):
@@ -38,12 +41,16 @@ class Experts:
     keeps_rows = False
 
     def __init__(self, layer):
-        global _scratch
+        global _scratch, _scratch_mid
         w1, w2 = layer.w13_weight, layer.w2_weight
-        assert w1.shape == (EXPERTS, MID, LAT // 2) and w2.shape == (EXPERTS, LAT, MID // 2)
+        mid = w1.shape[1]
+        assert mid in _SUPPORTED_MIDS, f"Unsupported moe4 intermediate size {mid} (expected {_SUPPORTED_MIDS})"
+        assert w1.shape == (EXPERTS, mid, LAT // 2) and w2.shape == (EXPERTS, LAT, mid // 2)
+        self.mid = mid
+        self.lib = _library(mid)
         self.w1, device = w1, w1.device
-        self.rows1 = torch.empty((EXPERTS, MID, 16), dtype=torch.uint8, device=device)
-        self.cols2 = torch.empty((EXPERTS, 128, 33, LAT // 2), dtype=torch.uint8, device=device)
+        self.rows1 = torch.empty((EXPERTS, mid, 16), dtype=torch.uint8, device=device)
+        self.cols2 = torch.empty((EXPERTS, mid // 32, 33, LAT // 2), dtype=torch.uint8, device=device)
         self.rows2 = torch.empty((EXPERTS, LAT), dtype=torch.float32, device=device)
         for a in range(0, EXPERTS, 32):
             part = slice(a, a + 32)
@@ -58,15 +65,18 @@ class Experts:
             w = w2[part]
             for odd in range(2):
                 c = ((w >> 4) if odd else (w & 15)).transpose(1, 2)
-                self.cols2[part, :, 1 + odd::2] = (c[..., 0::2] | c[..., 1::2] << 4).reshape(-1, 128, 16, LAT // 2)
+                self.cols2[part, :, 1 + odd::2] = (c[..., 0::2] | c[..., 1::2] << 4).reshape(-1, mid // 32, 16, LAT // 2)
         if _scratch is None:
-            _scratch = torch.zeros(_library().nemo_moe4_scratch_bytes(), dtype=torch.uint8, device=device)
+            _scratch = torch.zeros(self.lib.nemo_moe4_scratch_bytes(), dtype=torch.uint8, device=device)
+            _scratch_mid = mid
+        else:
+            assert _scratch_mid == mid, f"Mixed moe4 intermediate sizes in one process: {_scratch_mid} vs {mid}"
 
     def run(self, x, weights, ids):
         assert x.dtype == torch.bfloat16 and x.shape[1] == LAT and ids.shape[1] == TOPK
         x, weights, ids = x.contiguous(), weights.float().contiguous(), ids.to(torch.int32).contiguous()
         out = torch.empty_like(x)
-        code = _library().nemo_moe4_run(
+        code = self.lib.nemo_moe4_run(
             self.w1.data_ptr(), self.rows1.data_ptr(), self.cols2.data_ptr(), self.rows2.data_ptr(), x.data_ptr(),
             ids.data_ptr(), weights.data_ptr(), out.data_ptr(), _scratch.data_ptr(), x.shape[0],
             torch.cuda.current_stream().cuda_stream,
@@ -81,7 +91,7 @@ class Experts:
         if self.keeps_rows:
             return
         ids = ids.to(torch.int32).contiguous()
-        code = _library().nemo_moe4_expand(self.cols2.data_ptr(), ids.data_ptr(), _used.data_ptr(), _rows.data_ptr(),
+        code = self.lib.nemo_moe4_expand(self.cols2.data_ptr(), ids.data_ptr(), _used.data_ptr(), _rows.data_ptr(),
                                            ids.numel(), torch.cuda.current_stream().cuda_stream)
         if code:
             raise RuntimeError(f"expert expansion failed: {code}")
