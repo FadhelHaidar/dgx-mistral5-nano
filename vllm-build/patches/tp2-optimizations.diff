@@ -44,10 +44,10 @@ index fb7137e..9a65007 100644
      if (
          q.shape != (num_tokens, heads, key_dim)
 diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_conv_pack.py b/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_conv_pack.py
-index 42bd2b4..6fdee68 100644
+index 42bd2b4..beb65c1 100644
 --- a/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_conv_pack.py
 +++ b/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_conv_pack.py
-@@ -116,14 +116,20 @@ def conv_pack_prefill(
+@@ -116,14 +116,19 @@ def conv_pack_prefill(
      starts = metadata.non_spec_query_start_loc
      has_state = metadata.has_initial_state
      tiles = (metadata.nums_dict or {}).get(8)
@@ -63,7 +63,6 @@ index 42bd2b4..6fdee68 100644
          or envs.VLLM_BATCH_INVARIANT
          or USE_DEFAULT_FLA_NORM
 -        or x.shape[1] != CHANNELS
-+        or x.shape[1] != channels
          or x.stride(1) != 1
 -        or weight.shape != (CHANNELS, 4)
 -        or state.shape[1] != CHANNELS
@@ -72,7 +71,7 @@ index 42bd2b4..6fdee68 100644
          or state.shape[2] < 3
          or x.dtype != torch.bfloat16
          or state.dtype != x.dtype
-@@ -142,10 +148,10 @@ def conv_pack_prefill(
+@@ -142,10 +147,10 @@ def conv_pack_prefill(
          return None
  
      n = x.shape[0]
@@ -87,7 +86,7 @@ index 42bd2b4..6fdee68 100644
          x,
          weight,
          state,
-@@ -161,7 +167,7 @@ def conv_pack_prefill(
+@@ -161,7 +166,7 @@ def conv_pack_prefill(
          *weight.stride(),
          *state.stride(),
          slots.stride(0),
@@ -97,12 +96,15 @@ index 42bd2b4..6fdee68 100644
          KEY_DIM,
          VALUE_DIM,
 diff --git a/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_prep.py b/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_prep.py
-index 3b6671d..8c88df3 100644
+index 3b6671d..9d796df 100644
 --- a/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_prep.py
 +++ b/vllm/models/mistral/mistral_large5/nvidia/gdp_prefill_prep.py
-@@ -88,8 +88,11 @@ def pack_prefill_qkv(
+@@ -87,9 +87,14 @@ def pack_prefill_qkv(
+     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor | None, *, compact_q: bool = False
  ):
      """Pack supported GDP inputs, optionally including unnormalized values."""
++    if not envs.VLLM_ML5_GDP_PREFILL_PACK_QK:
++        return None
      num_tokens = q.shape[0]
 +    heads = q.shape[1] if q.ndim == 3 else 0
 +    if heads not in (12, 24):
@@ -113,7 +115,7 @@ index 3b6671d..8c88df3 100644
          or v.stride(-1) != 1
          or v.dtype != q.dtype
          or v.device != q.device
-@@ -99,8 +102,8 @@ def pack_prefill_qkv(
+@@ -99,8 +104,8 @@ def pack_prefill_qkv(
          envs.VLLM_BATCH_INVARIANT
          or USE_DEFAULT_FLA_NORM
          or num_tokens < MIN_TOKENS
@@ -124,7 +126,7 @@ index 3b6671d..8c88df3 100644
          or q.dtype != torch.bfloat16
          or k.dtype != torch.bfloat16
          or q.stride(-1) != 1
-@@ -109,7 +112,7 @@ def pack_prefill_qkv(
+@@ -109,7 +114,7 @@ def pack_prefill_qkv(
          or not current_platform.is_device_capability(121)
      ):
          return None
@@ -133,7 +135,7 @@ index 3b6671d..8c88df3 100644
  
  
  def _pack_qk(
-@@ -117,21 +120,22 @@ def _pack_qk(
+@@ -117,21 +122,22 @@ def _pack_qk(
      k: torch.Tensor,
      v: torch.Tensor | None = None,
      *,
@@ -161,3 +163,33 @@ index 3b6671d..8c88df3 100644
          VALUE_DIM=VALUE_DIM, COMPACT_Q=compact_q,
          num_warps=_NUM_WARPS,
      )  # fmt: skip
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py b/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
+index 46fbc52..eda19a4 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
+@@ -166,20 +166,16 @@ class MistralNvfp4FusedMoE(ModelOptNvFp4FusedMoE):
+             return moe4.run(x, topk_weights, topk_ids)
+         if moe4 is not None:
+             moe4.expand(topk_ids)
+-        if shared_experts is None and (moe4 is not None or x.shape[0] > 8):
+-            # FlashInfer leaves slots marked -1 out of its expert buckets, so pruned experts cost nothing.
+-            # Pointing them at another expert puts the same token in one bucket twice, which garbled some rows.
+-            return super().apply(layer, x, topk_weights, topk_ids, None, None)
+-        if os.environ.get("VLLM_ML5_MOE_ADAPTIVE_TOPK") == "1":
+-            # Pruned slots (-1) reuse the row's top expert with weight 0, so the
+-            # kernels read no extra expert weights and add exactly zero.
+-            best = topk_ids.gather(1, topk_weights.argmax(dim=1, keepdim=True))
+-            topk_ids = torch.where(topk_ids < 0, best, topk_ids)
+         wrapper = getattr(self, "_b12x_decode", None)
+         if wrapper is None or not 1 <= x.shape[0] <= 8 or shared_experts is not None:
++            # FlashInfer leaves slots marked -1 out of its expert buckets, so pruned experts cost nothing.
+             return super().apply(
+                 layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input,
+             )
++        if os.environ.get("VLLM_ML5_MOE_ADAPTIVE_TOPK") == "1":
++            # Pruned slots (-1) reuse the row's top expert with weight 0 for b12x.
++            best = topk_ids.gather(1, topk_weights.argmax(dim=1, keepdim=True))
++            topk_ids = torch.where(topk_ids < 0, best, topk_ids)
+ 
+         from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import moe_dispatch
+ 

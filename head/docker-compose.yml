@@ -33,7 +33,7 @@ services:
       - VLLM_MISTRAL_FUSED_AR_WIDE_RESIDUAL=0
       - VLLM_WORKER_MULTIPROC_METHOD=spawn
       - VLLM_ENGINE_READY_TIMEOUT_S=3600
-      - PYTORCH_ALLOC_CONF=expandable_segments:True,per_process_memory_fraction:0.82
+      - PYTORCH_ALLOC_CONF=expandable_segments:True,per_process_memory_fraction:${NEMO_MEMORY_CAP:-0.82}
       # sojufx recipe knobs (keep identical on head and worker)
       # Note: NEMO_Q2_HEAD and NEMO_DRAFT_VOCAB still require TP=1 and stay off at TP=2.
       - NEMO_TRUNK=${NEMO_TRUNK:-nvfp4}
@@ -42,7 +42,7 @@ services:
       - NEMO_B12X_DECODE=${NEMO_B12X_DECODE:-1}
       - NEMO_Q2_HEAD=0
       - NEMO_MOE4=${NEMO_MOE4:-1}
-      - NEMO_KEEP_ROWS=${NEMO_KEEP_ROWS:-14}
+      - NEMO_KEEP_ROWS=${NEMO_KEEP_ROWS:-28}
       - NEMO_MEMORY_CAP=${NEMO_MEMORY_CAP:-0.82}
       - NEMO_OVERLAP=${NEMO_OVERLAP:-1}
       - NEMO_OVERLAP_PRIORITY=${NEMO_OVERLAP_PRIORITY:-experts}

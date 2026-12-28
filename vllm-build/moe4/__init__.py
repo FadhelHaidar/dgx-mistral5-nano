@@ -46,7 +46,6 @@ class Experts:
         mid = w1.shape[1]
         assert mid in _SUPPORTED_MIDS, f"Unsupported moe4 intermediate size {mid} (expected {_SUPPORTED_MIDS})"
         assert w1.shape == (EXPERTS, mid, LAT // 2) and w2.shape == (EXPERTS, LAT, mid // 2)
-        self.mid = mid
         self.lib = _library(mid)
         self.w1, device = w1, w1.device
         self.rows1 = torch.empty((EXPERTS, mid, 16), dtype=torch.uint8, device=device)
@@ -119,7 +118,7 @@ def attach(method, layer):
     device = layer.w13_weight.device
     gen = torch.Generator(device).manual_seed(len(_loaded))
     worst = 1.0
-    for tokens in (1, 2, 5, 8):
+    for tokens in (1, 2, 3, 5, 8):
         x = torch.randn(tokens, LAT, device=device, generator=gen).to(torch.bfloat16)
         ids = torch.rand(tokens, EXPERTS, device=device, generator=gen).topk(TOPK).indices.to(torch.int32)
         weights = torch.full((tokens, TOPK), 0.316, dtype=torch.float32, device=device)

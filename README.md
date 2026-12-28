@@ -135,7 +135,7 @@ HEAD_HOST=dgx-1 WORKER_HOST=dgx-2 bash nemochonk.sh status
 HEAD_HOST=dgx-1 WORKER_HOST=dgx-2 bash nemochonk.sh stop
 ```
 
-Optional overrides: `HEAD_HOST` (empty for local), `WORKER_HOST` (`dgx-2`), and `REMOTE_DIR` (`~/nemochonk-nano-cluster`) in the environment; `API_HOST` (`0.0.0.0`), `API_PORT` (`8000`), `RAY_PORT` (`6379`), `MAX_NUM_SEQS` (`16`), `DRAFT_SAMPLING` (`probabilistic` or `greedy`), `NEMO_B12X_DECODE` (`1`), `NEMO_MOE4` (`1`), `NEMO_KEEP_ROWS` (`14`), `NEMO_MEMORY_CAP` (`0.82`), `NEMO_OVERLAP` (`1`), `NEMO_OVERLAP_PRIORITY` (`experts`), `NEMO_PROMPT_GATE` (`1`), `NEMO_DECODE_GATE` (`1`), `VLLM_ML5_FAST_GDP_DECODE` (`1`), `VLLM_ML5_GDP_DECODE_FUSE_GATES` (`1`), `VLLM_ML5_GDP_PREFILL_PACK_QK` (`1`), `VLLM_ML5_GDP_PREFILL_CONV_PACK` (`1`), and `HF_TOKEN` in `.env` or the environment.
+Optional overrides: `HEAD_HOST` (empty for local), `WORKER_HOST` (`dgx-2`), and `REMOTE_DIR` (`~/nemochonk-nano-cluster`) in the shell environment or `.env`. Set all cluster/model runtime overrides in `.env` so [`nemochonk.sh`](nemochonk.sh) syncs identical values to `dgx-2`: `API_HOST` (`0.0.0.0`), `API_PORT` (`8000`), `RAY_PORT` (`6379`), `MAX_NUM_SEQS` (`16`), `DRAFT_SAMPLING` (`probabilistic` or `greedy`), `NEMO_B12X_DECODE` (`1`), `NEMO_MOE4` (`1`), `NEMO_KEEP_ROWS` (`28`), `NEMO_MEMORY_CAP` (`0.82`), `NEMO_OVERLAP` (`1`), `NEMO_OVERLAP_PRIORITY` (`experts`), `NEMO_PROMPT_GATE` (`1`), `NEMO_DECODE_GATE` (`1`), `VLLM_ML5_FAST_GDP_DECODE` (`1`), `VLLM_ML5_GDP_DECODE_FUSE_GATES` (`1`), `VLLM_ML5_GDP_PREFILL_PACK_QK` (`1`), `VLLM_ML5_GDP_PREFILL_CONV_PACK` (`1`), and `HF_TOKEN`.
 
 <details>
 <summary>Manual Docker Compose commands</summary>

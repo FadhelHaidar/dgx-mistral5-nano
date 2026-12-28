@@ -36,7 +36,7 @@ COPY moe4 /tmp/moe4
 RUN dest="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/nemo_moe4" \
  && mkdir -p "$dest" && cp /tmp/moe4/__init__.py "$dest/" \
  && "$CUDA_HOME/bin/nvcc" -DMID_SIZE=4096 -gencode arch=compute_121a,code=sm_121a -O3 -std=c++17 -shared -Xcompiler -fPIC,-w /tmp/moe4/moe4.cu -o "$dest/libnemo_moe4.so" \
- && "$CUDA_HOME/bin/nvcc" -DMID_SIZE=2048 -gencode arch=compute_121a,code=sm_121a -O3 -std=c++17 -shared -Xcompiler -fPIC,-w /tmp/moe4/moe4.cu -o "$dest/libnemo_moe4_2048.so" \
+ && "$CUDA_HOME/bin/nvcc" -DNP=256 -DMID_SIZE=2048 -gencode arch=compute_121a,code=sm_121a -O3 -std=c++17 -shared -Xcompiler -fPIC,-w /tmp/moe4/moe4.cu -o "$dest/libnemo_moe4_2048.so" \
  && rm -rf /tmp/moe4
 COPY tuning/fp4-modules.json tuning/draft-vocab-32768.json /tuning/
 WORKDIR /engine
