@@ -1,5 +1,8 @@
-engine/
+.env
+.env.*
+!.env.example
 *.log
-build.pid
+bench.jsonl
 __pycache__/
-state/
+*.pyc
+vllm-build/engine/
